@@ -69,296 +69,59 @@ jobs:
           sed -i 's/minSdkVersion = 22/minSdkVersion = 23/' android/variables.gradle
           grep -n "minSdkVersion\|rgcfaIncludeGoogle" android/variables.gradle
 
-      - name: Native back button + predictive back gesture (drag shows the previous step)
+      - name: Native back button (normal back without screen effects)
         working-directory: app
         run: |
           F=$(find android/app/src/main/java -name MainActivity.java | head -n 1)
           [ -n "$F" ] || { echo "::error::MainActivity.java not found"; exit 1; }
           PKG=$(grep -m1 '^package ' "$F" | sed 's/package \(.*\);/\1/')
           echo "MainActivity: $F (package $PKG)"
-          # allow Android 13+/14+ predictive back (gives the edge arrow + progress events)
+          # Disable predictive-back screen effects; keep normal Android back dispatch.
           M=android/app/src/main/AndroidManifest.xml
-          grep -q 'enableOnBackInvokedCallback' "$M" || sed -i 's#<application#<application android:enableOnBackInvokedCallback="true"#' "$M"
-          grep -n 'enableOnBackInvokedCallback' "$M" || { echo "::error::could not enable predictive back in the manifest"; exit 1; }
+          if grep -q 'android:enableOnBackInvokedCallback=' "$M"; then
+            sed -i 's/android:enableOnBackInvokedCallback="[^"]*"/android:enableOnBackInvokedCallback="false"/g' "$M"
+          else
+            sed -i 's#<application#<application android:enableOnBackInvokedCallback="false"#' "$M"
+          fi
+          grep -q 'android:enableOnBackInvokedCallback="false"' "$M" || { echo "::error::could not disable predictive back in the manifest"; exit 1; }
           cat > "$F" <<JAVA
           package $PKG;
 
-          import android.graphics.Bitmap;
-          import android.graphics.Color;
-          import android.graphics.Outline;
-          import android.graphics.PorterDuff;
-          import android.graphics.Rect;
-          import android.os.Build;
           import android.os.Bundle;
-          import android.os.Handler;
-          import android.os.Looper;
-          import android.view.MotionEvent;
-          import android.view.PixelCopy;
-          import android.view.View;
-          import android.view.ViewGroup;
-          import android.view.ViewOutlineProvider;
           import android.webkit.WebView;
-          import android.widget.ImageView;
-          import androidx.activity.BackEventCompat;
           import androidx.activity.OnBackPressedCallback;
           import com.getcapacitor.BridgeActivity;
-          import java.util.ArrayList;
 
           public class MainActivity extends BridgeActivity {
               private static final String BACK_JS = "(function(){try{return window.__jalsaBack?window.__jalsaBack():0}catch(e){return 0}})()";
-              private static final String SIG_JS = "(function(){try{return window.__jalsaSig?window.__jalsaSig():''}catch(e){return ''}})()";
-
-              private interface SnapCb { void done(Bitmap b); }
-
-              private final Handler h = new Handler(Looper.getMainLooper());
-              private WebView wv;
-              private ImageView prevImg;
-              private boolean busy = false;
-              private float radius = 0f;
-              private float dp = 1f;
-              private final ArrayList<Bitmap> stackBmp = new ArrayList<>();
-              private final ArrayList<String> stackSig = new ArrayList<>();
-              private Bitmap curBmp = null;
-              private String curSig = null;
-              private int setupTries = 0;
-
-              private final Runnable checkRun = new Runnable() {
-                  @Override public void run() { check(); }
-              };
+              private boolean backPending = false;
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
-                  dp = getResources().getDisplayMetrics().density;
                   getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
-                      @Override public void handleOnBackStarted(BackEventCompat e) { startGesture(); }
-                      @Override public void handleOnBackProgressed(BackEventCompat e) { progressGesture(e); }
-                      @Override public void handleOnBackCancelled() { cancelGesture(); }
-                      @Override public void handleOnBackPressed() { commitBack(); }
+                      @Override public void handleOnBackPressed() { runBack(); }
                   });
-                  h.post(new Runnable() { @Override public void run() { setup(); } });
               }
 
-              @Override public void onResume() { super.onResume(); scheduleCheck(1500); }
-              @Override public void onPause() { super.onPause(); h.removeCallbacks(checkRun); }
-
-              private WebView getWv() {
-                  if (wv == null) {
-                      try { wv = getBridge().getWebView(); } catch (Exception e) { wv = null; }
-                  }
-                  return wv;
-              }
-
-              private void setup() {
-                  WebView w = getWv();
-                  if (w == null) {
-                      if (++setupTries < 20) h.postDelayed(new Runnable() { @Override public void run() { setup(); } }, 300);
+              private void runBack() {
+                  if (backPending) return;
+                  final WebView w;
+                  try {
+                      w = getBridge().getWebView();
+                  } catch (Exception e) {
+                      finish();
                       return;
                   }
-                  w.setOnTouchListener((v, ev) -> {
-                      if (ev.getActionMasked() == MotionEvent.ACTION_UP) scheduleCheck(700);
-                      return false;
-                  });
-                  w.setOutlineProvider(new ViewOutlineProvider() {
-                      @Override public void getOutline(View v, Outline o) {
-                          o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), radius);
-                      }
-                  });
-                  scheduleCheck(3500);
-              }
-
-              private void ensureImg() {
-                  if (prevImg != null) return;
-                  WebView w = getWv();
-                  if (w == null || !(w.getParent() instanceof ViewGroup)) return;
-                  ViewGroup p = (ViewGroup) w.getParent();
-                  prevImg = new ImageView(this);
-                  prevImg.setScaleType(ImageView.ScaleType.FIT_XY);
-                  prevImg.setBackgroundColor(0xFF2A0007);
-                  prevImg.setVisibility(View.GONE);
-                  p.addView(prevImg, 0, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-              }
-
-              /* ---------- screen snapshots (one per step, taken only when the screen signature changes) ---------- */
-              private void scheduleCheck(long d) {
-                  h.removeCallbacks(checkRun);
-                  h.postDelayed(checkRun, d);
-              }
-
-              private void check() {
-                  if (busy) { scheduleCheck(1000); return; }
-                  WebView w = getWv();
-                  if (w == null) return;
-                  try {
-                      w.evaluateJavascript(SIG_JS, v -> onSig(v));
-                  } catch (Exception e) { }
-              }
-
-              private void onSig(String v) {
-                  if (v == null || v.length() <= 2 || "null".equals(v) || busy) return;
-                  if (curSig == null) { curSig = v; delayedSnap(v, 400); return; }
-                  if (v.equals(curSig)) return;
-                  int n = stackSig.size();
-                  if (n > 0 && stackSig.get(n - 1).equals(v)) {
-                      curBmp = stackBmp.remove(n - 1);
-                      stackSig.remove(n - 1);
-                      curSig = v;
-                  } else {
-                      if (curBmp != null) {
-                          stackBmp.add(curBmp);
-                          stackSig.add(curSig);
-                          if (stackSig.size() > 6) { stackBmp.remove(0); stackSig.remove(0); }
-                      } else {
-                          stackBmp.clear();
-                          stackSig.clear();
-                      }
-                      curSig = v;
-                      curBmp = null;
-                      delayedSnap(v, 450);
-                  }
-              }
-
-              private void delayedSnap(final String sig, long delay) {
-                  h.postDelayed(new Runnable() {
-                      @Override public void run() {
-                          if (busy || !sig.equals(curSig)) return;
-                          snap(new SnapCb() {
-                              @Override public void done(Bitmap b) {
-                                  if (b != null && sig.equals(curSig) && !busy) curBmp = b;
-                              }
-                          });
-                      }
-                  }, delay);
-              }
-
-              private void snap(final SnapCb cb) {
-                  if (Build.VERSION.SDK_INT < 26) return;
-                  WebView w = getWv();
-                  if (w == null || w.getWidth() <= 0 || w.getHeight() <= 0) return;
-                  try {
-                      int[] loc = new int[2];
-                      w.getLocationInWindow(loc);
-                      final Bitmap bmp = Bitmap.createBitmap(Math.max(1, w.getWidth() / 2), Math.max(1, w.getHeight() / 2), Bitmap.Config.ARGB_8888);
-                      Rect src = new Rect(loc[0], loc[1], loc[0] + w.getWidth(), loc[1] + w.getHeight());
-                      PixelCopy.request(getWindow(), src, bmp, r -> cb.done(r == PixelCopy.SUCCESS ? bmp : null), h);
-                  } catch (Exception e) { cb.done(null); }
-              }
-
-              private Bitmap drawNow(WebView w) {
-                  try {
-                      int bw = Math.max(1, w.getWidth() / 2), bh = Math.max(1, w.getHeight() / 2);
-                      Bitmap b = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
-                      android.graphics.Canvas c = new android.graphics.Canvas(b);
-                      c.scale(0.5f, 0.5f);
-                      w.draw(c);
-                      return b;
-                  } catch (Throwable t) { return null; }
-              }
-
-              /* ---------- predictive back gesture ---------- */
-              private void startGesture() {
-                  WebView w = getWv();
-                  if (w == null) return;
-                  busy = true;
-                  ensureImg();
-                  if (prevImg != null) {
-                      Bitmap b = stackBmp.isEmpty() ? null : stackBmp.get(stackBmp.size() - 1);
-                      if (b == null) b = curBmp;
-                      if (b == null) b = drawNow(w);
-                      if (b != null) prevImg.setImageBitmap(b); else prevImg.setImageDrawable(null);
-                      prevImg.setScaleX(0.92f);
-                      prevImg.setScaleY(0.92f);
-                      prevImg.setColorFilter(Color.argb(120, 0, 0, 0), PorterDuff.Mode.SRC_ATOP);
-                      prevImg.setVisibility(View.VISIBLE);
-                  }
-                  w.animate().cancel();
-                  w.setClipToOutline(true);
-              }
-
-              private void progressGesture(BackEventCompat e) {
-                  WebView w = getWv();
-                  if (w == null || !busy) return;
-                  float p = Math.max(0f, Math.min(1f, e.getProgress()));
-                  float dir = (e.getSwipeEdge() == BackEventCompat.EDGE_LEFT) ? 1f : -1f;
-                  float s = 1f - 0.1f * p;
-                  w.setScaleX(s);
-                  w.setScaleY(s);
-                  w.setTranslationX(dir * p * 24f * dp);
-                  radius = p * 32f * dp;
-                  w.invalidateOutline();
-                  if (prevImg != null) {
-                      float ps = 0.92f + 0.08f * p;
-                      prevImg.setScaleX(ps);
-                      prevImg.setScaleY(ps);
-                      prevImg.setColorFilter(Color.argb((int) (120f * (1f - p)), 0, 0, 0), PorterDuff.Mode.SRC_ATOP);
-                  }
-              }
-
-              private void cancelGesture() {
-                  WebView w = getWv();
-                  if (w == null) { busy = false; return; }
-                  w.animate().scaleX(1f).scaleY(1f).translationX(0f).setDuration(200).withEndAction(new Runnable() {
-                      @Override public void run() { resetViews(); }
-                  }).start();
-              }
-
-              private void resetViews() {
-                  WebView w = getWv();
-                  if (w != null) {
-                      w.animate().cancel();
-                      w.setScaleX(1f);
-                      w.setScaleY(1f);
-                      w.setTranslationX(0f);
-                      w.setAlpha(1f);
-                      radius = 0f;
-                      w.setClipToOutline(false);
-                  }
-                  if (prevImg != null) {
-                      prevImg.setVisibility(View.GONE);
-                      prevImg.setImageDrawable(null);
-                      prevImg.clearColorFilter();
-                  }
-                  busy = false;
-                  scheduleCheck(600);
-              }
-
-              private void commitBack() {
-                  final WebView w = getWv();
-                  if (busy && w != null) {
-                      w.animate().scaleX(0.85f).scaleY(0.85f).alpha(0f).setDuration(130).withEndAction(new Runnable() {
-                          @Override public void run() { runBack(true); }
-                      }).start();
-                  } else {
-                      runBack(false);
-                  }
-              }
-
-              private void runBack(final boolean animated) {
-                  final WebView w = getWv();
                   if (w == null) { finish(); return; }
+                  backPending = true;
                   try {
                       w.evaluateJavascript(BACK_JS, value -> {
-                          if (!"1".equals(value)) {
-                              MainActivity.this.finish();
-                              return;
-                          }
-                          if (animated) {
-                              h.postDelayed(new Runnable() {
-                                  @Override public void run() {
-                                      w.setScaleX(1f);
-                                      w.setScaleY(1f);
-                                      w.setTranslationX(0f);
-                                      w.setAlpha(0f);
-                                      w.animate().alpha(1f).setDuration(110).withEndAction(new Runnable() {
-                                          @Override public void run() { resetViews(); }
-                                      }).start();
-                                  }
-                              }, 90);
-                          } else {
-                              scheduleCheck(600);
-                          }
+                          backPending = false;
+                          if (!"1".equals(value)) MainActivity.this.finish();
                       });
                   } catch (Exception e) {
+                      backPending = false;
                       MainActivity.this.finish();
                   }
               }
