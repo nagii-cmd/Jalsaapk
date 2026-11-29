@@ -174,7 +174,7 @@ jobs:
                   ViewGroup p = (ViewGroup) w.getParent();
                   prevImg = new ImageView(this);
                   prevImg.setScaleType(ImageView.ScaleType.FIT_XY);
-                  prevImg.setBackgroundColor(0xFF07080D);
+                  prevImg.setBackgroundColor(0xFF2A0007);
                   prevImg.setVisibility(View.GONE);
                   p.addView(prevImg, 0, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
               }
@@ -244,6 +244,17 @@ jobs:
                   } catch (Exception e) { cb.done(null); }
               }
 
+              private Bitmap drawNow(WebView w) {
+                  try {
+                      int bw = Math.max(1, w.getWidth() / 2), bh = Math.max(1, w.getHeight() / 2);
+                      Bitmap b = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+                      android.graphics.Canvas c = new android.graphics.Canvas(b);
+                      c.scale(0.5f, 0.5f);
+                      w.draw(c);
+                      return b;
+                  } catch (Throwable t) { return null; }
+              }
+
               /* ---------- predictive back gesture ---------- */
               private void startGesture() {
                   WebView w = getWv();
@@ -252,6 +263,8 @@ jobs:
                   ensureImg();
                   if (prevImg != null) {
                       Bitmap b = stackBmp.isEmpty() ? null : stackBmp.get(stackBmp.size() - 1);
+                      if (b == null) b = curBmp;
+                      if (b == null) b = drawNow(w);
                       if (b != null) prevImg.setImageBitmap(b); else prevImg.setImageDrawable(null);
                       prevImg.setScaleX(0.92f);
                       prevImg.setScaleY(0.92f);
