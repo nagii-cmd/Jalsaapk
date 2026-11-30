@@ -1,0 +1,272 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+  repository_dispatch:
+    types: [jalsa-source-updated]
+
+permissions:
+  contents: write
+  pages: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Check signing secrets exist
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ]; then
+            echo "::error::Missing secrets. Add KEYSTORE_BASE64, KEYSTORE_PASSWORD and KEY_ALIAS in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          echo "Signing secrets found."
+
+      - name: Check private-source secret/variable exist
+        env:
+          SRC_REPO: ${{ vars.JALSA_SRC_REPO }}
+          SRC_PAT: ${{ secrets.JALSA_PAT }}
+        run: |
+          if [ -z "$SRC_REPO" ] || [ -z "$SRC_PAT" ]; then
+            echo "::error::Missing JALSA_SRC_REPO (Settings > Secrets and variables > Actions > Variables) or JALSA_PAT (same place, Secrets tab). See setup notes."
+            exit 1
+          fi
+          echo "Private source repo: $SRC_REPO"
+
+      - name: Checkout private game source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.JALSA_SRC_REPO }}
+          token: ${{ secrets.JALSA_PAT }}
+          path: src-private
+
+      - name: Pick the newest HTML file from the private source
+        id: pickhtml
+        run: |
+          cd src-private
+          if [ -f index.html ]; then HTML=index.html; else HTML=$(ls -v *.html 2>/dev/null | tail -n 1); fi
+          if [ -z "$HTML" ]; then echo "::error::No .html file found in the private source repo."; exit 1; fi
+          echo "Using: $HTML"
+          echo "html_path=src-private/$HTML" >> "$GITHUB_OUTPUT"
+
+      - name: Obfuscate the game source
+        run: |
+          npm install --no-save javascript-obfuscator@4
+          mkdir -p build
+          node tools/obfuscate.js "${{ steps.pickhtml.outputs.html_path }}" build/obfuscated.html
+          mkdir -p app/www publish
+          cp build/obfuscated.html app/www/index.html
+          cp build/obfuscated.html publish/index.html
+
+      - name: Publish obfuscated build to GitHub Pages (gh-pages branch)
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: publish
+          publish_branch: gh-pages
+          force_orphan: true
+
+      - name: Create Capacitor project
+        working-directory: app
+        run: |
+          npm init -y
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/app@6 @capacitor-firebase/authentication@6 --legacy-peer-deps
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.jalsa.game",
+            "appName": "جلسة",
+            "webDir": "www",
+            "server": { "androidScheme": "https" },
+            "android": { "allowMixedContent": true },
+            "plugins": {
+              "FirebaseAuthentication": {
+                "skipNativeAuth": true,
+                "providers": ["google.com"]
+              }
+            }
+          }
+          EOF
+          npx cap add android
+          printf '\next {\n  rgcfaIncludeGoogle = true\n}\n' >> android/variables.gradle
+          sed -i 's/minSdkVersion = 22/minSdkVersion = 23/' android/variables.gradle
+          grep -n "minSdkVersion\|rgcfaIncludeGoogle" android/variables.gradle
+
+      - name: Native back button (normal back without screen effects)
+        working-directory: app
+        run: |
+          F=$(find android/app/src/main/java -name MainActivity.java | head -n 1)
+          [ -n "$F" ] || { echo "::error::MainActivity.java not found"; exit 1; }
+          PKG=$(grep -m1 '^package ' "$F" | sed 's/package \(.*\);/\1/')
+          echo "MainActivity: $F (package $PKG)"
+          # Disable predictive-back screen effects; keep normal Android back dispatch.
+          M=android/app/src/main/AndroidManifest.xml
+          if grep -q 'android:enableOnBackInvokedCallback=' "$M"; then
+            sed -i 's/android:enableOnBackInvokedCallback="[^"]*"/android:enableOnBackInvokedCallback="false"/g' "$M"
+          else
+            sed -i 's#<application#<application android:enableOnBackInvokedCallback="false"#' "$M"
+          fi
+          grep -q 'android:enableOnBackInvokedCallback="false"' "$M" || { echo "::error::could not disable predictive back in the manifest"; exit 1; }
+          cat > "$F" <<JAVA
+          package $PKG;
+
+          import android.os.Bundle;
+          import android.webkit.WebView;
+          import androidx.activity.OnBackPressedCallback;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              private static final String BACK_JS = "(function(){try{return window.__jalsaBack?window.__jalsaBack():0}catch(e){return 0}})()";
+              private boolean backPending = false;
+
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                      @Override public void handleOnBackPressed() { runBack(); }
+                  });
+              }
+
+              private void runBack() {
+                  if (backPending) return;
+                  final WebView w;
+                  try {
+                      w = getBridge().getWebView();
+                  } catch (Exception e) {
+                      finish();
+                      return;
+                  }
+                  if (w == null) { finish(); return; }
+                  backPending = true;
+                  try {
+                      w.evaluateJavascript(BACK_JS, value -> {
+                          backPending = false;
+                          if (!"1".equals(value)) MainActivity.this.finish();
+                      });
+                  } catch (Exception e) {
+                      backPending = false;
+                      MainActivity.this.finish();
+                  }
+              }
+          }
+          JAVA
+          cat "$F"
+
+      - name: Add Firebase config
+        run: |
+          if [ -f google-services.json ]; then
+            cp google-services.json app/android/app/google-services.json
+            echo "Firebase config added."
+          else
+            echo "::warning::google-services.json not found in repo root."
+          fi
+
+      - name: Live-update mode (the APK loads the game from GitHub Pages)
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"; REPO="${GITHUB_REPOSITORY#*/}"
+          # the real Pages address (handles custom domains / user sites)
+          URL=$(gh api "repos/${GITHUB_REPOSITORY}/pages" --jq .html_url 2>/dev/null || true)
+          if [ -z "$URL" ]; then
+            if [ "${REPO,,}" = "$OWNER.github.io" ]; then URL="https://$OWNER.github.io/"; else URL="https://$OWNER.github.io/$REPO/"; fi
+          fi
+          case "$URL" in */) ;; *) URL="$URL/";; esac
+          echo "Pages URL: $URL"
+          OK=0
+          for i in 1 2 3 4 5 6; do
+            if curl -sfL -o /dev/null "$URL"; then OK=1; break; fi
+            echo "Attempt $i: Pages not reachable yet, retrying in 10s..."; sleep 10
+          done
+          if [ "$OK" != 1 ]; then
+            echo "::error::GitHub Pages is not reachable at $URL. Enable Pages (Settings > Pages) and check the address. Build stopped so the APK is not silently built WITHOUT live updates."
+            exit 1
+          fi
+          node -e 'const fs=require("fs"),f="capacitor.config.json",c=JSON.parse(fs.readFileSync(f,"utf8"));c.server.url=process.argv[1];fs.writeFileSync(f,JSON.stringify(c,null,2))' "$URL"
+          echo "Live mode ON. capacitor.config.json:"; cat capacitor.config.json
+
+      - name: Add permissions (mic for voice chat)
+        working-directory: app
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's#</manifest>#    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />\n</manifest>#' "$M"
+          npx cap sync android
+          echo "--- config that is really inside the APK ---"
+          cat android/app/src/main/assets/capacitor.config.json
+          grep -q '"url"' android/app/src/main/assets/capacitor.config.json || { echo "::error::server.url is missing from the APK config, live updates would not work."; exit 1; }
+
+      - name: App icon (uses icon.png from repo root if present)
+        run: |
+          if [ ! -f icon.png ]; then echo "No icon.png found, keeping default icon."; exit 0; fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
+          R=app/android/app/src/main/res
+          rm -f $R/mipmap-*/ic_launcher.* $R/mipmap-*/ic_launcher_round.* $R/mipmap-*/ic_launcher_foreground.*
+          mkdir -p $R/mipmap-anydpi-v26 $R/values
+          for e in mdpi:48:108 hdpi:72:162 xhdpi:96:216 xxhdpi:144:324 xxxhdpi:192:432; do
+            d=${e%%:*}; r=${e#*:}; l=${r%%:*}; f=${r#*:}; i=$((f*64/100))
+            mkdir -p $R/mipmap-$d
+            convert icon.png -resize ${l}x${l} $R/mipmap-$d/ic_launcher.png
+            cp $R/mipmap-$d/ic_launcher.png $R/mipmap-$d/ic_launcher_round.png
+            convert icon.png -resize ${i}x${i} -background none -gravity center -extent ${f}x${f} $R/mipmap-$d/jalsa_fg.png
+          done
+          echo '<?xml version="1.0" encoding="utf-8"?><resources><color name="jalsa_bg">#2A0007</color></resources>' > $R/values/jalsa_bg.xml
+          X='<?xml version="1.0" encoding="utf-8"?><adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@color/jalsa_bg"/><foreground android:drawable="@mipmap/jalsa_fg"/></adaptive-icon>'
+          echo "$X" > $R/mipmap-anydpi-v26/ic_launcher.xml
+          echo "$X" > $R/mipmap-anydpi-v26/ic_launcher_round.xml
+
+      - name: Set versionCode (always increasing)
+        working-directory: app/android/app
+        run: |
+          grep -Eq 'versionCode [0-9]+' build.gradle || { echo "::error::versionCode line not found in build.gradle"; exit 1; }
+          # minutes since 1970: always bigger than any previous build, even if the workflow file is renamed and the run number restarts
+          VC=$(( $(date +%s) / 60 ))
+          echo "VERSION_CODE=$VC" >> "$GITHUB_ENV"
+          sed -i -E "s/versionCode [0-9]+/versionCode ${VC}/" build.gradle
+          grep -n "versionCode" build.gradle
+
+      - name: Build release APK (unsigned)
+        working-directory: app/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Sign APK with the permanent key
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BT="$SDK/build-tools/$(ls "$SDK/build-tools" | grep -E '^[0-9.]+$' | sort -V | tail -n 1)"
+          echo "Using build-tools: $BT"
+          IN=$(ls app/android/app/build/outputs/apk/release/*.apk | head -n 1)
+          echo "Input APK: $IN"
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/jalsa.keystore"
+          "$BT/zipalign" -p -f 4 "$IN" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/jalsa.keystore" --ks-pass env:KS_PASS --key-pass env:KS_PASS --ks-key-alias "$KS_ALIAS" --out Jalsa.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify --print-certs Jalsa.apk
+          rm -f "$RUNNER_TEMP/jalsa.keystore" "$RUNNER_TEMP/aligned.apk"
+
+      - name: Publish APK as a Release (direct download link)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ env.VERSION_CODE }}
+          name: Jalsa APK #${{ github.run_number }} (${{ env.VERSION_CODE }})
+          make_latest: true
+          files: Jalsa.apk
