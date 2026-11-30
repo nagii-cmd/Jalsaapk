@@ -117,11 +117,22 @@ for (let i = matches.length - 1; i >= 0; i--) {
   out = out.slice(0, matches[i].bodyStart) + obfuscated[i] + out.slice(matches[i].bodyEnd);
 }
 
-// 4) Structural sanity: same number of <script tags before/after.
-const tagsBefore = (html.match(/<script\b/g) || []).length;
-const tagsAfter = (out.match(/<script\b/g) || []).length;
-if (tagsBefore !== tagsAfter) {
-  console.error(`Script tag count changed (${tagsBefore} -> ${tagsAfter}) — refusing to write output.`);
+// 4) Structural sanity: real <script> tags (inline + src) must be identical.
+//    (Counting raw "<script" text is wrong: JS strings/comments may contain it,
+//    and obfuscation hides those strings, which gave a false alarm.)
+const realTags = s => {
+  const tags = s.match(/<script\b[^>]*>[\s\S]*?<\/script>/g) || [];
+  return {
+    total: tags.length,
+    external: tags
+      .filter(t => /^<script[^>]*\bsrc=/.test(t))
+      .map(t => t.match(/\bsrc=["']?([^"'\s>]+)/)[1]),
+  };
+};
+const before = realTags(html);
+const after = realTags(out);
+if (before.total !== after.total || before.external.join('|') !== after.external.join('|')) {
+  console.error(`Script structure changed (${before.total} -> ${after.total}) — refusing to write output.`);
   process.exit(1);
 }
 if (out.length < originalLen * 0.5) {
