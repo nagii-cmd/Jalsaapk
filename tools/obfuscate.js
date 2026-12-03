@@ -103,6 +103,9 @@ const obfuscated = matches.map((entry, i) => {
     console.error(`Chunk ${i} (chars ${entry.bodyStart}-${entry.bodyEnd}) failed to obfuscate:`, e.message);
     process.exit(1);
   }
+  // The obfuscator may print a literal "</script>" or "<!--" from a string,
+  // which would cut the tag short in HTML. Escape both (same value in JS).
+  code = code.replace(/<\/(script)/gi, '<\\/$1').replace(/<!--/g, '<\\x21--');
   // Syntax-only sanity check (doesn't execute, doesn't need other chunks' globals).
   const f = path.join(tmpDir, `chunk${i}.js`);
   fs.writeFileSync(f, code);
@@ -123,13 +126,25 @@ for (let i = matches.length - 1; i >= 0; i--) {
   out = out.slice(0, matches[i].bodyStart) + obfuscated[i] + out.slice(matches[i].bodyEnd);
 }
 
-// 4) Structural sanity: same number of <script tags before/after.
-const tagsBefore = (html.match(/<script\b/g) || []).length;
-const tagsAfter = (out.match(/<script\b/g) || []).length;
-if (tagsBefore !== tagsAfter) {
-  console.error(`Script tag count changed (${tagsBefore} -> ${tagsAfter}) — refusing to write output.`);
+// 4) Structural sanity: the REAL script tags must be identical before/after.
+//    Plain text "<script" inside a JS string (document.write) is not a tag and
+//    legitimately disappears once strings are encoded, so don't count raw text.
+const realTags = src => {
+  const re = /<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+  const tags = [];
+  let t;
+  while ((t = re.exec(src))) {
+    if (t[1] && t[1].toLowerCase() === 'script') tags.push(t[0].slice(0, t[0].indexOf('>') + 1));
+  }
+  return tags;
+};
+const tagsBefore = realTags(html);
+const tagsAfter = realTags(out);
+if (JSON.stringify(tagsBefore) !== JSON.stringify(tagsAfter)) {
+  console.error(`Script tags changed (${tagsBefore.length} -> ${tagsAfter.length}) — refusing to write output.`);
   process.exit(1);
 }
+console.log(`Script tags unchanged: ${tagsAfter.length}.`);
 if (out.length < originalLen * 0.5) {
   console.error('Output suspiciously small compared to input — refusing to write output.');
   process.exit(1);
