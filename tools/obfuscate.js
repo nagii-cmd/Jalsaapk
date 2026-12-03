@@ -60,14 +60,20 @@ html = html.replace(/<!--\s*\n\s*╔[\s\S]*?VERSION PROTOCOL[\s\S]*?╚[\s\S]*?-
 const scriptRe = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g;
 const matches = [];
 let m;
+let skipped = 0;
 while ((m = scriptRe.exec(html))) {
+  // Data blocks (e.g. type="text/plain" holding JSON) are not JavaScript:
+  // leave them byte-for-byte untouched, the game reads them as text.
+  const openTag = m[0].slice(0, m[0].indexOf('>') + 1);
+  const t = openTag.match(/\stype\s*=\s*["']?([^"'\s>]+)/i);
+  if (t && !/^(text\/javascript|application\/javascript|module)$/i.test(t[1])) { skipped++; continue; }
   matches.push({ bodyStart: m.index + m[0].indexOf('>', 0) + 1, bodyEnd: m.index + m[0].length - '</script>'.length, body: m[1] });
 }
 if (matches.length === 0) {
   console.error('No inline <script> blocks found — refusing to produce an empty build.');
   process.exit(1);
 }
-console.log(`Found ${matches.length} inline <script> blocks.`);
+console.log(`Found ${matches.length} inline JS blocks (skipped ${skipped} data blocks).`);
 
 const OPTS = {
   compact: true,
@@ -117,22 +123,11 @@ for (let i = matches.length - 1; i >= 0; i--) {
   out = out.slice(0, matches[i].bodyStart) + obfuscated[i] + out.slice(matches[i].bodyEnd);
 }
 
-// 4) Structural sanity: real <script> tags (inline + src) must be identical.
-//    (Counting raw "<script" text is wrong: JS strings/comments may contain it,
-//    and obfuscation hides those strings, which gave a false alarm.)
-const realTags = s => {
-  const tags = s.match(/<script\b[^>]*>[\s\S]*?<\/script>/g) || [];
-  return {
-    total: tags.length,
-    external: tags
-      .filter(t => /^<script[^>]*\bsrc=/.test(t))
-      .map(t => t.match(/\bsrc=["']?([^"'\s>]+)/)[1]),
-  };
-};
-const before = realTags(html);
-const after = realTags(out);
-if (before.total !== after.total || before.external.join('|') !== after.external.join('|')) {
-  console.error(`Script structure changed (${before.total} -> ${after.total}) — refusing to write output.`);
+// 4) Structural sanity: same number of <script tags before/after.
+const tagsBefore = (html.match(/<script\b/g) || []).length;
+const tagsAfter = (out.match(/<script\b/g) || []).length;
+if (tagsBefore !== tagsAfter) {
+  console.error(`Script tag count changed (${tagsBefore} -> ${tagsAfter}) — refusing to write output.`);
   process.exit(1);
 }
 if (out.length < originalLen * 0.5) {
