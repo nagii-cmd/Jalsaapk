@@ -1288,4 +1288,4 @@ jobs:
           tag_name: build-${{ env.VERSION_CODE }}
           name: Jalsa v${{ env.GAME_VERSION }} APK #${{ github.run_number }} (${{ env.VERSION_CODE }})
           make_latest: true
-          files: Jalsa.apk
+          files: Kawa.apk
