@@ -1,0 +1,59 @@
+name: Publish Firestore rules
+
+# يدوي فقط. يقرأ firestore.rules من الـrepo الخاص، يفحصه، وإذا سليم ينشره.
+on:
+  workflow_dispatch:
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.JALSA_SRC_REPO }}
+          token: ${{ secrets.JALSA_PAT }}
+          path: src-private
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Check and publish
+        env:
+          FIRESTORE_SA: ${{ secrets.FIRESTORE_SA }}
+        run: |
+          cat > "$RUNNER_TEMP/rules.js" <<'NODEJS'
+          const fs = require('fs'), crypto = require('crypto');
+          const sa = JSON.parse(process.env.FIRESTORE_SA);
+          const content = fs.readFileSync('src-private/firestore.rules', 'utf8');
+          const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+          const die = (...m) => { console.error('::error::' + m.join(' ')); process.exit(1); };
+          (async () => {
+            const now = Math.floor(Date.now() / 1000);
+            const input = b64({ alg: 'RS256', typ: 'JWT' }) + '.' + b64({ iss: sa.client_email, aud: 'https://oauth2.googleapis.com/token',
+              iat: now, exp: now + 3600, scope: 'https://www.googleapis.com/auth/firebase' });
+            const assertion = input + '.' + crypto.sign('RSA-SHA256', Buffer.from(input), sa.private_key).toString('base64url');
+            const t = await (await fetch('https://oauth2.googleapis.com/token', { method: 'POST',
+              body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }) })).json();
+            if (!t.access_token) die('google auth failed', JSON.stringify(t));
+            const base = 'https://firebaserules.googleapis.com/v1/projects/' + sa.project_id;
+            const call = async (method, path, body) => {
+              const r = await fetch(base + path, { method, body: JSON.stringify(body),
+                headers: { Authorization: 'Bearer ' + t.access_token, 'Content-Type': 'application/json' } });
+              const j = await r.json();
+              if (!r.ok) die(method, path, String(r.status), JSON.stringify(j));
+              return j;
+            };
+            console.log('File lines:', content.split('\n').length - 1);
+            const source = { files: [{ name: 'firestore.rules', content }] };
+            const issues = (await call('POST', ':test', { source })).issues || [];
+            for (const i of issues) {
+              const p = i.sourcePosition || {};
+              console.log(i.severity, 'line', p.line, 'column', p.column, i.description);
+            }
+            if (issues.some((i) => i.severity === 'ERROR')) die('rules have errors, nothing was published');
+            const rs = await call('POST', '/rulesets', { source });
+            const name = 'projects/' + sa.project_id + '/releases/cloud.firestore';
+            await call('PATCH', '/releases/cloud.firestore', { release: { name, rulesetName: rs.name } });
+            console.log('OK: rules published', rs.name);
+          })().catch((e) => die(e.stack));
+          NODEJS
+          node "$RUNNER_TEMP/rules.js"
