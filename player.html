@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ar"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Jalsa Player</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#p{position:absolute;left:0;top:0;width:100%;height:100%}#p iframe{position:absolute;left:0;top:0;width:100%;height:100%;border:0}</style>
+</head><body><div id="p"></div>
+<script>
+/* Jalsa cinema player. Lives on GitHub Pages (a real https origin) so YouTube/Twitch/Kick get a valid
+   Referer/parent. The game talks to it with postMessage. Keys: YouTube id | tw:channel | tv:videoId | kk:channel */
+(function(){"use strict";
+var P=window.parent,box=document.getElementById("p"),plat="",key="",yt=null,ytOn=0,tw=null,kf=null,kU="",iv=0,gen=0,mute=0;
+function out(m){m.jz=1;try{P.postMessage(m,"*")}catch(e){}}
+function sst(s,t,l){out({e:"s",s:s,t:t||0,l:l?1:0})}
+function stopIv(){if(iv){clearInterval(iv);iv=0}}
+function startIv(f){stopIv();iv=setInterval(f,1000)}
+function clean(){stopIv();gen++;try{if(yt&&plat!=="yt"){yt.destroy();yt=null;ytOn=0}}catch(e){}tw=null;kf=null;if(plat!=="yt")box.innerHTML=""}
+function script(src,ok,bad){var s=document.createElement("script");s.src=src;s.async=true;s.onload=ok;s.onerror=bad;document.head.appendChild(s)}
+function ts(t){t=Math.max(0,Math.floor(t||0));return Math.floor(t/3600)+"h"+Math.floor(t%3600/60)+"m"+(t%60)+"s"}
+
+/* ---------- YouTube ---------- */
+var ytq=null;
+function ytLoad(id,t){
+  if(yt&&ytOn){try{yt.loadVideoById({videoId:id,startSeconds:t})}catch(e){}return}
+  if(yt)return;
+  var g=gen,mk=function(){if(g!==gen||yt)return;var d=document.createElement("div");d.style.cssText="position:absolute;left:0;top:0;width:100%;height:100%";box.appendChild(d);
+    yt=new YT.Player(d,{width:"100%",height:"100%",videoId:id,playerVars:{autoplay:1,controls:0,disablekb:1,fs:0,modestbranding:1,rel:0,playsinline:1,iv_load_policy:3,start:Math.floor(t),origin:location.origin},
+    events:{onReady:function(){ytOn=1;out({e:"ready"})},
+      onStateChange:function(e){var s=e.data,tm=0;try{tm=yt.getCurrentTime()}catch(x){}sst(s,tm,0);if(s===1)startIv(function(){try{sst(yt.getPlayerState(),yt.getCurrentTime(),0)}catch(x){}});else stopIv()},
+      onError:function(e){out({e:"err",c:e.data})},onAutoplayBlocked:function(){out({e:"blk"})}}})};
+  if(window.YT&&YT.Player)return mk();
+  ytq=mk;var prev=window.onYouTubeIframeAPIReady;window.onYouTubeIframeAPIReady=function(){try{prev&&prev()}catch(e){}var f=ytq;ytq=null;f&&f()};
+  if(!window.__ytS){window.__ytS=1;script("https://www.youtube.com/iframe_api",null,function(){out({e:"err",c:"np"})});}
+}
+/* ---------- Twitch ---------- */
+function twLoad(isVod,id,t){
+  var g=gen,mk=function(){if(g!==gen)return;var o={width:"100%",height:"100%",parent:[location.hostname],autoplay:true,muted:!!mute};
+    if(isVod){o.video=id;if(t>0)o.time=ts(t)}else o.channel=id;
+    tw=new Twitch.Player("p",o);var E=Twitch.Player;
+    tw.addEventListener(E.READY,function(){out({e:"ready"})});
+    tw.addEventListener(E.PLAYING,function(){sst(1,isVod?tw.getCurrentTime():0,!isVod);if(isVod)startIv(function(){try{sst(1,tw.getCurrentTime(),0)}catch(x){}})});
+    tw.addEventListener(E.PAUSE,function(){stopIv();sst(2,isVod?tw.getCurrentTime():0,!isVod)});
+    tw.addEventListener(E.ENDED,function(){stopIv();sst(0,0,!isVod)});
+    tw.addEventListener(E.OFFLINE,function(){out({e:"err",c:"off"})});
+    tw.addEventListener(E.PLAYBACK_BLOCKED,function(){out({e:"blk"})})};
+  if(window.Twitch&&Twitch.Player)return mk();
+  script("https://player.twitch.tv/js/embed/v1.js",mk,function(){out({e:"err",c:"np"})})
+}
+/* ---------- Kick (no player API: pause = unload the frame, play = load it again) ---------- */
+function kkShow(){if(kf){try{kf.remove()}catch(e){}}kf=document.createElement("iframe");
+  kf.setAttribute("allow","autoplay; encrypted-media; picture-in-picture; fullscreen");kf.setAttribute("allowfullscreen","");kf.setAttribute("referrerpolicy","strict-origin-when-cross-origin");
+  kf.onload=function(){out({e:"ready"});sst(1,0,1)};kf.src="https://player.kick.com/"+encodeURIComponent(kU)+"?autoplay=true&muted="+(mute?"true":"false");box.appendChild(kf)}
+function kkLoad(ch){kU=ch;kkShow()}
+
+/* ---------- commands from the game ---------- */
+function load(k,t){
+  k=String(k||"");var np,id,m;
+  if(m=k.match(/^tw:([\w]{3,25})$/)){np="tw";id=m[1]}
+  else if(m=k.match(/^tv:(\d{5,})$/)){np="tv";id=m[1]}
+  else if(m=k.match(/^kk:([\w-]{2,40})$/)){np="kk";id=m[1]}
+  else if(m=k.match(/^[\w-]{11}$/)){np="yt";id=k}
+  else return out({e:"err",c:"bad"});
+  if(np==="yt"&&plat==="yt"){key=k;ytLoad(id,t);return}
+  if(np!=="yt"&&yt){try{yt.destroy()}catch(e){}yt=null;ytOn=0}
+  var was=plat;plat=np;key=k;if(was!==np||np!=="yt")clean();
+  if(np==="yt")ytLoad(id,t);else if(np==="tw")twLoad(false,id,0);else if(np==="tv")twLoad(true,id,t);else kkLoad(id)
+}
+window.addEventListener("message",function(ev){
+  if(ev.source!==P)return;var d=ev.data;if(!d||d.jz!==1)return;
+  try{
+    if(d.c==="load")load(d.k,+d.t||0);
+    else if(d.c==="play"){if(plat==="yt")yt&&ytOn&&yt.playVideo();else if(plat==="tw"||plat==="tv")tw&&tw.play();else if(plat==="kk"&&!kf)kkShow()}
+    else if(d.c==="pause"){if(plat==="yt")yt&&ytOn&&yt.pauseVideo();else if(plat==="tw"||plat==="tv")tw&&tw.pause();else if(plat==="kk"&&kf){try{kf.remove()}catch(e){}kf=null;sst(2,0,1)}}
+    else if(d.c==="seek"){var t=+d.t||0;if(plat==="yt")yt&&ytOn&&yt.seekTo(t,true);else if(plat==="tv")tw&&tw.seek(t)}
+    else if(d.c==="unmute"){mute=0;if(plat==="yt")yt&&ytOn&&yt.unMute();else if(plat==="tw"||plat==="tv"){tw&&tw.setMuted(false)}}
+  }catch(e){}
+});
+/* first video comes in the address hash so it starts without waiting for a message */
+var h=location.hash.replace(/^#/,"").split("&"),H={};h.forEach(function(x){var i=x.indexOf("=");if(i>0)H[x.slice(0,i)]=decodeURIComponent(x.slice(i+1))});
+if(H.k)load(H.k,+H.t||0);
+})();
+</script></body></html>
