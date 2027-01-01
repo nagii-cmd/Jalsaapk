@@ -132,6 +132,8 @@ jobs:
           cp "${{ steps.pickhtml.outputs.html_path }}" build/game-src.html
           # Lobby videos load from the Pages site; inside the APK the game needs its full address.
           sed -i "s|@@ZAR_PAGES@@|${URL}|g" build/game-src.html
+          # The update notice compares this with version.json on Pages.
+          sed -i "s|@@ZAR_VER@@|${GAME_VERSION}|g" build/game-src.html
           # Push notification server (Cloudflare Worker), from the repo variable ZAR_PUSH_URL.
           if [[ "$ZAR_PUSH_URL" =~ ^https://[A-Za-z0-9._/-]+$ ]]; then
             sed -i "s|@@ZAR_PUSH_URL@@|${ZAR_PUSH_URL%/}|g" build/game-src.html
@@ -219,6 +221,10 @@ jobs:
         env:
           CRYPTO_KEY: ${{ secrets.JALSA_CRYPTO_KEY }}
           GH_TOKEN: ${{ github.token }}
+          KILL_OLD: ${{ vars.ZAR_KILL_OLD }}
+          GATE_URL: ${{ vars.ZAR_GATE_URL }}
+          GATE_TEST: ${{ vars.ZAR_GATE_TEST }}
+          UPDATE_URL: ${{ vars.ZAR_UPDATE_URL }}
         run: |
           # What changed vs. the old step: game.bin used to be the WHOLE game (~6 MB) encrypted,
           # downloaded on every app launch. Now game.bin is a tiny bootstrap (a few KB). The installed
@@ -377,7 +383,34 @@ jobs:
           </head>""".replace('@@BG@@',bg)
           open(p,'w',encoding='utf-8').write(t.replace('</head>',css,1))
           BOOTBG
-          node tools/pack.js build/obfuscated.html publish "$URL" "$BUILD_ID" build/bootstrap.html
+          if [ "$KILL_OLD" = "1" ]; then
+            # Old APKs: game.bin becomes an "update required" page. No game payload is published.
+            [ -n "$GATE_URL" ] || { echo "::error::ZAR_KILL_OLD=1 needs ZAR_GATE_URL, otherwise the NEW app would be blocked too"; exit 1; }
+            [ "$GATE_TEST" != "1" ] || { echo "::error::remove ZAR_GATE_TEST before ZAR_KILL_OLD=1, otherwise players cannot get the new APK"; exit 1; }
+            LINK="${UPDATE_URL:-https://github.com/$GITHUB_REPOSITORY/releases/latest}"
+            [[ "$LINK" =~ ^https://[A-Za-z0-9._/?=-]+$ ]] || { echo "::error::ZAR_UPDATE_URL must be an https address"; exit 1; }
+            cat > build/bootstrap.html <<'UPDPAGE'
+          <!doctype html>
+          <html dir="rtl" lang="ar"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+          <title>زار</title>
+          <style>
+          html,body{height:100%;margin:0;background:#412b2b;color:#fff;font-family:Tahoma,system-ui,sans-serif}
+          body{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}
+          h1{font-size:28px;margin:0 0 14px}
+          p{font-size:16px;line-height:1.8;margin:0 0 26px}
+          a{display:inline-block;padding:14px 34px;border-radius:99px;background:#fff;color:#412b2b;font-weight:bold;font-size:18px;text-decoration:none}
+          </style></head><body>
+          <h1>لازم تحدّث اللعبة</h1>
+          <p>هذه النسخة توقفت.<br>نزّل النسخة الجديدة وثبّتها فوق القديمة حتى تكمل لعبك.<br>لا تحذف اللعبة قبل التثبيت.</p>
+          <a href="@@UPDATE_URL@@">تنزيل التحديث</a>
+          <script>try{indexedDB.deleteDatabase("jalsa_boot")}catch(e){}</script>
+          </body></html>
+          UPDPAGE
+            sed -i "s|@@UPDATE_URL@@|${LINK}|g" build/bootstrap.html
+          else
+            node tools/pack.js build/obfuscated.html publish "$URL" "$BUILD_ID" build/bootstrap.html
+          fi
           # game.bin = the bootstrap, encrypted with the SAME master key/format the installed APK expects.
           node tools/encrypt.js build/bootstrap.html build/game.bin "$CRYPTO_KEY"
           cp build/game.bin publish/game.bin
@@ -514,6 +547,9 @@ jobs:
             echo "::warning::sw.js not found in repo root; the website will not work offline."
           fi
 
+      - name: Publish version.json (read by the in-game update notice)
+        run: printf '{"v":"%s"}' "$GAME_VERSION" > publish/version.json
+
       - name: Publish encrypted build to GitHub Pages (gh-pages branch)
         uses: peaceiris/actions-gh-pages@v4
         with:
@@ -590,6 +626,7 @@ jobs:
           echo "GAME_URL=${URL}game.bin" >> "$GITHUB_ENV"
 
       - name: Verify the game payload is reachable (stops the build if not)
+        if: vars.ZAR_KILL_OLD != '1'
         run: |
           BASE="${GAME_URL%game.bin}"
           if [ "$BASE" != "$PAYLOAD_BASE" ]; then
@@ -630,21 +667,176 @@ jobs:
           fi
           grep -q 'android:enableOnBackInvokedCallback="false"' "$M" || { echo "::error::could not disable predictive back in the manifest"; exit 1; }
 
-          # Android's own launch screen: same colour as the loading screen instead of the default one.
+          # Android's own launch screen: reddish-brown (#412b2b) with ONLY the animated vector icon (no loading text/bar).
           python3 - <<'SPLASH'
-          import re
+          import os, re
           res='android/app/src/main/res'
-          open(res+'/values/zar_colors.xml','w').write('<resources><color name="zar_bg">#412b2b</color></resources>')
-          s=res+'/values/styles.xml'
-          x=open(s,encoding='utf-8').read()
-          items=('<item name="android:windowBackground">@color/zar_bg</item>'
-                 '<item name="windowSplashScreenBackground">@color/zar_bg</item>')
+          os.makedirs(res+'/values', exist_ok=True)
+          os.makedirs(res+'/drawable', exist_ok=True)
+          os.makedirs(res+'/animator', exist_ok=True)
+          open(res+'/values/zar_colors.xml','w',encoding='utf-8').write('<resources><color name="zar_bg">#412b2b</color></resources>')
+
+          # 1. Pure vector icon (288x288 Android 12+ splash viewport).
+          # Transform math: pivot=(128,128), translate=(16,16), scale=(0.62,0.62)
+          # -> (128,128) maps EXACTLY to (144,144); max corner+half-stroke radius = 68.2dp (safe circle = 80dp).
+          vec = """<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="288dp"
+              android:height="288dp"
+              android:viewportWidth="288"
+              android:viewportHeight="288">
+              <group android:name="ico_root" android:pivotX="128" android:pivotY="128" android:translateX="16" android:translateY="16" android:scaleX="0.62" android:scaleY="0.62">
+                  <group android:name="top_clip">
+                      <clip-path android:pathData="M128,29 L216,80 L128,131 L40,80 Z"/>
+                      <group android:name="seg1" android:pivotX="62.5" android:pivotY="79" android:scaleX="0" android:scaleY="0">
+                          <path android:fillColor="#FF2438" android:pathData="M44.8,67 L80.2,67 A4.8,4.8 0 0,1 85,71.8 L85,86.2 A4.8,4.8 0 0,1 80.2,91 L44.8,91 A4.8,4.8 0 0,1 40,86.2 L40,71.8 A4.8,4.8 0 0,1 44.8,67 Z"/>
+                      </group>
+                      <group android:name="seg2" android:pivotX="108.25" android:pivotY="79" android:scaleX="0" android:scaleY="0">
+                          <path android:fillColor="#C828A4" android:pathData="M96.8,67 L119.7,67 A4.8,4.8 0 0,1 124.5,71.8 L124.5,86.2 A4.8,4.8 0 0,1 119.7,91 L96.8,91 A4.8,4.8 0 0,1 92,86.2 L92,71.8 A4.8,4.8 0 0,1 96.8,67 Z"/>
+                      </group>
+                      <group android:name="seg3" android:pivotX="147.75" android:pivotY="79" android:scaleX="0" android:scaleY="0">
+                          <path android:fillColor="#6F4AF2" android:pathData="M136.3,67 L159.2,67 A4.8,4.8 0 0,1 164,71.8 L164,86.2 A4.8,4.8 0 0,1 159.2,91 L136.3,91 A4.8,4.8 0 0,1 131.5,86.2 L131.5,71.8 A4.8,4.8 0 0,1 136.3,67 Z"/>
+                      </group>
+                      <group android:name="seg4" android:pivotX="193.5" android:pivotY="79" android:scaleX="0" android:scaleY="0">
+                          <path android:fillColor="#108CFF" android:pathData="M175.8,67 L211.2,67 A4.8,4.8 0 0,1 216,71.8 L216,86.2 A4.8,4.8 0 0,1 211.2,91 L175.8,91 A4.8,4.8 0 0,1 171,86.2 L171,71.8 A4.8,4.8 0 0,1 175.8,67 Z"/>
+                      </group>
+                      <group android:name="rails" android:pivotX="128" android:pivotY="79" android:scaleX="0">
+                          <path android:fillColor="#FFFFFF" android:pathData="M34,58.2 L222,58.2 L222,67.2 L34,67.2 Z M34,90.8 L222,90.8 L222,99.8 L34,99.8 Z"/>
+                      </group>
+                  </group>
+                  <path android:name="hex_line"
+                      android:pathData="M128,25 L205,70 Q220,79 220,96 L220,160 Q220,177 205,186 L143,222 Q128,231 113,222 L51,186 Q36,177 36,160 L36,96 Q36,79 51,70 Z"
+                      android:strokeColor="#FFFFFF" android:strokeWidth="11.4" android:strokeAlpha="0"
+                      android:strokeLineJoin="round" android:strokeLineCap="round" android:trimPathEnd="0"/>
+                  <path android:name="arm_l"
+                      android:pathData="M40,81 L128,132"
+                      android:strokeColor="#FFFFFF" android:strokeWidth="11.4" android:strokeAlpha="0"
+                      android:strokeLineJoin="round" android:strokeLineCap="round" android:trimPathEnd="0"/>
+                  <path android:name="arm_r"
+                      android:pathData="M216,81 L128,132"
+                      android:strokeColor="#FFFFFF" android:strokeWidth="11.4" android:strokeAlpha="0"
+                      android:strokeLineJoin="round" android:strokeLineCap="round" android:trimPathEnd="0"/>
+                  <path android:name="spine"
+                      android:pathData="M128,132 L128,227"
+                      android:strokeColor="#FFFFFF" android:strokeWidth="11.4" android:strokeAlpha="0"
+                      android:strokeLineJoin="round" android:strokeLineCap="round" android:trimPathEnd="0"/>
+                  <group android:name="play_tri" android:pivotX="81.5" android:pivotY="155" android:scaleX="0" android:scaleY="0" android:translateX="-8">
+                      <path android:fillColor="#F2162A"
+                          android:pathData="M67,135.9 Q67,128 73.8,132 L103,149.2 Q109,152.8 103,156.8 L73.8,176.2 Q67,180.7 67,172.6 Z"/>
+                  </group>
+                  <group android:name="pip1" android:pivotX="155.5" android:pivotY="187" android:scaleX="0" android:scaleY="0">
+                      <group android:pivotX="155.5" android:pivotY="187" android:rotation="22">
+                          <path android:fillColor="#0A98FF" android:pathData="M155.5,175.6 A9.0,11.4 0 1,0 155.5,198.4 A9.0,11.4 0 1,0 155.5,175.6 Z"/>
+                      </group>
+                  </group>
+                  <group android:name="pip2" android:pivotX="173.5" android:pivotY="156.5" android:scaleX="0" android:scaleY="0">
+                      <group android:pivotX="173.5" android:pivotY="156.5" android:rotation="22">
+                          <path android:fillColor="#0A98FF" android:pathData="M173.5,145.1 A9.0,11.4 0 1,0 173.5,167.9 A9.0,11.4 0 1,0 173.5,145.1 Z"/>
+                      </group>
+                  </group>
+                  <group android:name="pip3" android:pivotX="191.5" android:pivotY="126" android:scaleX="0" android:scaleY="0">
+                      <group android:pivotX="191.5" android:pivotY="126" android:rotation="22">
+                          <path android:fillColor="#0A98FF" android:pathData="M191.5,114.6 A9.0,11.4 0 1,0 191.5,137.4 A9.0,11.4 0 1,0 191.5,114.6 Z"/>
+                      </group>
+                  </group>
+              </group>
+          </vector>"""
+          # Static fallback (all strokes and shapes visible) for Android 11 and below
+          vec_static = (vec
+              .replace('android:strokeAlpha="0"', 'android:strokeAlpha="1"')
+              .replace('android:trimPathEnd="0"', 'android:trimPathEnd="1"')
+              .replace('android:scaleX="0" android:scaleY="0"', 'android:scaleX="1" android:scaleY="1"')
+              .replace('android:scaleX="0"', 'android:scaleX="1"')
+              .replace('android:translateX="-8"', 'android:translateX="0"'))
+          open(res+'/drawable/zar_splash_vec.xml','w',encoding='utf-8').write(vec)
+          open(res+'/drawable/zar_splash_static.xml','w',encoding='utf-8').write(vec_static)
+
+          # 2. Layer-list fallback for Android 11 and below (minSdkVersion=23 supports width/height): solid #412b2b + centered icon only
+          open(res+'/drawable/zar_splash_bg.xml','w',encoding='utf-8').write("""<?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:drawable="@color/zar_bg"/>
+              <item android:drawable="@drawable/zar_splash_static" android:gravity="center" android:width="220dp" android:height="220dp"/>
+          </layer-list>""")
+
+          # 3. Native ObjectAnimator definitions (total duration = 980ms, fits cleanly inside Android 12+ 1000ms splash limit!)
+          # Includes 1ms strokeAlpha reveal so round line caps never flash a dot before drawing starts.
+          def write_trim(name, start, dur):
+              open(res+f'/animator/{name}.xml','w',encoding='utf-8').write(f"""<?xml version="1.0" encoding="utf-8"?>
+          <set xmlns:android="http://schemas.android.com/apk/res/android" android:ordering="together">
+              <objectAnimator android:propertyName="strokeAlpha" android:startOffset="{start}" android:duration="16"
+                  android:valueFrom="0" android:valueTo="1"/>
+              <objectAnimator android:propertyName="trimPathEnd" android:startOffset="{start}" android:duration="{dur}"
+                  android:valueFrom="0" android:valueTo="1" android:interpolator="@android:interpolator/fast_out_slow_in"/>
+          </set>""")
+
+          def write_scale_x(name, start, dur):
+              open(res+f'/animator/{name}.xml','w',encoding='utf-8').write(f"""<?xml version="1.0" encoding="utf-8"?>
+          <objectAnimator xmlns:android="http://schemas.android.com/apk/res/android"
+              android:propertyName="scaleX" android:startOffset="{start}" android:duration="{dur}"
+              android:valueFrom="0" android:valueTo="1" android:interpolator="@android:interpolator/fast_out_slow_in"/>""")
+
+          def write_pop(name, start, dur, slide_x=False):
+              extra = f"""
+              <objectAnimator android:propertyName="translateX" android:startOffset="{start}" android:duration="{dur}"
+                  android:valueFrom="-8" android:valueTo="0" android:interpolator="@android:interpolator/overshoot"/>""" if slide_x else ""
+              open(res+f'/animator/{name}.xml','w',encoding='utf-8').write(f"""<?xml version="1.0" encoding="utf-8"?>
+          <set xmlns:android="http://schemas.android.com/apk/res/android" android:ordering="together">
+              <objectAnimator android:propertyName="scaleX" android:startOffset="{start}" android:duration="{dur}"
+                  android:valueFrom="0" android:valueTo="1" android:interpolator="@android:interpolator/overshoot"/>
+              <objectAnimator android:propertyName="scaleY" android:startOffset="{start}" android:duration="{dur}"
+                  android:valueFrom="0" android:valueTo="1" android:interpolator="@android:interpolator/overshoot"/>{extra}
+          </set>""")
+
+          write_trim('zar_hex', 0, 380)
+          write_trim('zar_arm', 150, 260)
+          write_trim('zar_spine', 220, 230)
+          write_scale_x('zar_rails', 320, 220)
+          write_pop('zar_s1', 400, 220)
+          write_pop('zar_s2', 450, 220)
+          write_pop('zar_s3', 500, 220)
+          write_pop('zar_s4', 550, 220)
+          write_pop('zar_tri', 520, 260, slide_x=True)
+          write_pop('zar_p1', 620, 220)
+          write_pop('zar_p2', 690, 220)
+          write_pop('zar_p3', 760, 220)
+
+          # 4. AnimatedVectorDrawable tying every layer cleanly together
+          avd = """<?xml version="1.0" encoding="utf-8"?>
+          <animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:drawable="@drawable/zar_splash_vec">
+              <target android:name="hex_line" android:animation="@animator/zar_hex"/>
+              <target android:name="arm_l" android:animation="@animator/zar_arm"/>
+              <target android:name="arm_r" android:animation="@animator/zar_arm"/>
+              <target android:name="spine" android:animation="@animator/zar_spine"/>
+              <target android:name="rails" android:animation="@animator/zar_rails"/>
+              <target android:name="seg1" android:animation="@animator/zar_s1"/>
+              <target android:name="seg2" android:animation="@animator/zar_s2"/>
+              <target android:name="seg3" android:animation="@animator/zar_s3"/>
+              <target android:name="seg4" android:animation="@animator/zar_s4"/>
+              <target android:name="play_tri" android:animation="@animator/zar_tri"/>
+              <target android:name="pip1" android:animation="@animator/zar_p1"/>
+              <target android:name="pip2" android:animation="@animator/zar_p2"/>
+              <target android:name="pip3" android:animation="@animator/zar_p3"/>
+          </animated-vector>"""
+          open(res+'/drawable/zar_splash_anim.xml','w',encoding='utf-8').write(avd)
+
+          # 5. Wire Android launch theme in values/styles.xml (and values-v31/styles.xml if present)
+          items=('<item name="android:windowBackground">@drawable/zar_splash_bg</item>'
+                 '<item name="windowSplashScreenBackground">@color/zar_bg</item>'
+                 '<item name="windowSplashScreenAnimatedIcon">@drawable/zar_splash_anim</item>'
+                 '<item name="windowSplashScreenAnimationDuration">1000</item>')
           def fix(m):
-              body=re.sub(r'<item name="android:(?:window)?[bB]ackground">[^<]*</item>','',m.group(2))
+              body=re.sub(r'<item name="(?:android:)?(?:window)?(?:[bB]ackground|SplashScreen[A-Za-z]*)">[^<]*</item>','',m.group(2))
               return m.group(1)+body+items+m.group(3)
-          x,n=re.subn(r'(<style name="AppTheme\.NoActionBarLaunch"[^>]*>)(.*?)(</style>)',fix,x,flags=re.S)
-          if n: open(s,'w',encoding='utf-8').write(x)
-          else: print('::warning::launch theme not found: launch screen keeps its default colour')
+          patched=0
+          for s in (res+'/values/styles.xml', res+'/values-v31/styles.xml'):
+              if not os.path.exists(s): continue
+              x=open(s,encoding='utf-8').read()
+              x,n=re.subn(r'(<style name="AppTheme\.NoActionBarLaunch"[^>]*>)(.*?)(</style>)',fix,x,flags=re.S)
+              if n:
+                  open(s,'w',encoding='utf-8').write(x)
+                  patched+=n
+          if not patched: print('::warning::launch theme not found: launch screen keeps its default colour')
           SPLASH
 
           cat > "$F" <<JAVA
@@ -752,6 +944,22 @@ jobs:
 
                   @JavascriptInterface
                   public boolean restartsOnIcon() { return true; }
+
+                  // Update notice: restart the app so it downloads the newest game.
+                  @JavascriptInterface
+                  public void restartForUpdate() {
+                      runOnUiThread(() -> {
+                          try {
+                              Intent i = new Intent(MainActivity.this, JalsaRestartActivity.class);
+                              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                              i.putExtra("pid", android.os.Process.myPid());
+                              i.putExtra("alias", getPackageManager().getLaunchIntentForPackage(getPackageName()).getComponent().getClassName());
+                              startActivity(i);
+                          } catch (Exception e) {
+                              finishAndRemoveTask();
+                          }
+                      });
+                  }
 
                   @JavascriptInterface
                   public void setIcon(final String key) {
